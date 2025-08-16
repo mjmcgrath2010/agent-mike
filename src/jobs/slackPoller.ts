@@ -1,5 +1,9 @@
 import { WebClient } from "@slack/web-api";
 import type winston from "winston";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { vetConversationWithLLM } from "../api/services";
 
 export type CreateTicketFn = (
   summary: string,
@@ -10,6 +14,15 @@ interface PollerOptions {
   intervalMinutes?: number;
   intervalSeconds?: number;
   keywords?: string[];
+}
+
+interface TrackedThread {
+  channel: string;
+  rootTs: string;
+  filePath: string;
+  expiresAtMs: number;
+  messages: Array<{ user?: string; text?: string; ts?: string }>;
+  highestTs?: string;
 }
 
 export function startSlackPoller(
@@ -26,14 +39,13 @@ export function startSlackPoller(
     .map((k) => k.toLowerCase().trim())
     .filter(Boolean);
 
-  // Resolve interval preference: seconds first, then minutes, with env fallbacks
   const envSeconds = Number(process.env.POLL_INTERVAL_SECONDS ?? NaN);
   const intervalSeconds =
     options.intervalSeconds ?? (envSeconds > 0 ? envSeconds : 5);
   const effectiveIntervalMs = intervalSeconds * 1000;
 
   const lastProcessedTsByChannel: Record<string, string> = {};
-  const processedThreads = new Set<string>(); // key: `${channel}:${rootTs}`
+  const trackedThreads = new Map<string, TrackedThread>(); // key: `${channel}:${rootTs}`
 
   const includesKeyword = (text?: string): boolean => {
     if (!text) return false;
@@ -55,11 +67,56 @@ export function startSlackPoller(
       .join("\n");
   };
 
-  async function pollOnce(): Promise<void> {
-    logger.info(`Polling Slack for ${channels.length} channels`);
-    for (const channel of channels) {
-      logger.info(`Polling Slack for ${channel}`);
+  const writeThreadToFile = (thread: TrackedThread): void => {
+    const header = [
+      `Channel: ${thread.channel}`,
+      `Root TS: ${thread.rootTs}`,
+      `Collected Until: ${new Date(thread.expiresAtMs).toISOString()}`,
+      "",
+      "Conversation:",
+    ].join("\n");
+    const body = buildTimelineDescription(thread.messages);
+    const content = `${header}\n${body}\n`;
+    try {
+      fs.writeFileSync(thread.filePath, content, { encoding: "utf-8" });
+    } catch (err) {
+      logger.error(`Failed writing temp file ${thread.filePath}`, err as any);
+    }
+  };
 
+  async function finalizeThread(
+    key: string,
+    thread: TrackedThread
+  ): Promise<void> {
+    writeThreadToFile(thread);
+    logger.info(
+      `Conversation window complete for ${key}. Vetting with LLM: ${thread.filePath}`
+    );
+    try {
+      const result = await vetConversationWithLLM(thread.filePath);
+      if (result.shouldCreateTicket) {
+        await createTicket(result.summary, result.description);
+        logger.info(`LLM approved ticket creation for ${key}`);
+      } else {
+        logger.info(
+          `LLM declined ticket creation for ${key}. Rationale: ${result.rationale}`
+        );
+      }
+    } catch (err) {
+      logger.error(`LLM vetting failed for ${key}`, err as any);
+    }
+  }
+
+  async function pollOnce(): Promise<void> {
+    const now = Date.now();
+    for (const [key, thread] of trackedThreads) {
+      if (now >= thread.expiresAtMs) {
+        await finalizeThread(key, thread);
+        trackedThreads.delete(key);
+      }
+    }
+
+    for (const channel of channels) {
       try {
         const oldest = lastProcessedTsByChannel[channel];
         const history = await web.conversations.history({
@@ -69,14 +126,10 @@ export function startSlackPoller(
         } as any);
 
         const messages: any[] = (history as any).messages ?? [];
-        // Sort ascending by timestamp to advance watermark correctly
         messages.sort((a, b) => Number(a.ts) - Number(b.ts));
-
-        logger.info(messages);
 
         for (const msg of messages) {
           if (!msg || typeof msg.text !== "string") continue;
-          // Advance channel watermark
           if (
             msg.ts &&
             (!lastProcessedTsByChannel[channel] ||
@@ -85,55 +138,70 @@ export function startSlackPoller(
             lastProcessedTsByChannel[channel] = msg.ts as string;
           }
 
-          if (!includesKeyword(msg.text)) continue;
+          if (includesKeyword(msg.text)) {
+            const rootTs = (msg.thread_ts as string) || (msg.ts as string);
+            const trackKey = `${channel}:${rootTs}`;
+            if (!trackedThreads.has(trackKey)) {
+              const filePath = path.join(
+                os.tmpdir(),
+                `slack_context_${channel}_${rootTs.replace(".", "-")}.txt`
+              );
+              const expiresAtMs = Date.now() + 2 * 60 * 1000; // 2 minutes (TODO: make this configurable)
+              const initial: TrackedThread = {
+                channel,
+                rootTs,
+                filePath,
+                expiresAtMs,
+                messages: [],
+                highestTs: undefined,
+              };
+              trackedThreads.set(trackKey, initial);
+              logger.info(
+                `Tracking conversation for ${trackKey} → ${filePath}`
+              );
+            }
+          }
+        }
 
-          const rootTs = (msg.thread_ts as string) || (msg.ts as string);
-          const dedupeKey = `${channel}:${rootTs}`;
-          if (processedThreads.has(dedupeKey)) continue;
-
-          // Gather thread context
-          const repliesResp = await web.conversations.replies({
-            channel,
-            ts: rootTs,
-            limit: 100,
-          } as any);
-          const threadMessages: any[] = (repliesResp as any).messages ?? [msg];
-
-          const permalinkResp = await web.chat.getPermalink({
-            channel,
-            message_ts: rootTs,
-          });
-          const permalink = (permalinkResp as any)?.permalink ?? "";
-
-          const timeline = buildTimelineDescription(threadMessages);
-
-          const rootText = (threadMessages[0]?.text as string) || msg.text;
-          const summary = (rootText || "Slack issue detected").slice(0, 120);
-          const description = [
-            `Channel: ${channel}`,
-            permalink ? `Permalink: ${permalink}` : undefined,
-            "",
-            "Conversation:",
-            timeline,
-          ]
-            .filter(Boolean)
-            .join("\n");
-
+        for (const [key, thread] of trackedThreads) {
+          if (!key.startsWith(`${channel}:`)) continue;
           try {
-            await createTicket(summary, description);
-            processedThreads.add(dedupeKey);
-            logger.info(`Created Jira ticket for ${dedupeKey}`);
+            const repliesResp = await web.conversations.replies({
+              channel,
+              ts: thread.rootTs,
+              limit: 200,
+            } as any);
+            const threadMessages: any[] = (repliesResp as any).messages ?? [];
+            const existingByTs = new Map(
+              thread.messages.map((m) => [m.ts ?? Math.random().toString(), m])
+            );
+            for (const t of threadMessages) {
+              const ts = t.ts as string | undefined;
+              if (!ts) continue;
+              if (!existingByTs.has(ts)) {
+                existingByTs.set(ts, { user: t.user, text: t.text, ts });
+                if (
+                  !thread.highestTs ||
+                  Number(ts) > Number(thread.highestTs)
+                ) {
+                  thread.highestTs = ts;
+                }
+              }
+            }
+            thread.messages = Array.from(existingByTs.values()).sort(
+              (a, b) => Number(a.ts) - Number(b.ts)
+            );
+            writeThreadToFile(thread);
           } catch (err) {
-            logger.error(`Failed to create Jira ticket for ${dedupeKey}`, err);
+            logger.error(`Failed to refresh thread ${key}`, err as any);
           }
         }
       } catch (err) {
-        logger.error(`Polling failed for channel ${channel}`, err);
+        logger.error(`Polling failed for channel ${channel}`, err as any);
       }
     }
   }
 
-  // Kick off immediately, then on interval
   pollOnce()
     .catch((err) => logger.error("Initial poll failed", err))
     .then(() => {
